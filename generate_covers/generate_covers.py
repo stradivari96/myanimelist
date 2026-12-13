@@ -1,65 +1,51 @@
 import re
 import sys
-import asyncio
 import httpx
 
-IMAGE_PATTERN = r'og:image[^>]*content="(https://[^"]+/images/anime/[^"]+)"'
-URL_ANIME = 'https://myanimelist.net/anime/'
 URL_ANIMELIST = 'https://myanimelist.net/animelist/{}/load.json?offset={}&status=7'
+PAGE_SIZE = 300
+# Don't pretend to be a browser: MAL answers fake browser headers with a bot challenge.
 HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-    'Accept-Language': 'en-US,en;q=0.5',
+    'User-Agent': 'generate-covers/1.0',
+    'Accept': 'application/json',
 }
+# The list links to resized covers: /r/192x272/images/anime/1/2.jpg?s=... -> /images/anime/1/2.jpg
+COVER_PATTERN = re.compile(r'^(https://[^/]+)(?:/r/\d+x\d+)?(/images/anime/[^?"]+)')
 
 
-async def fetch_anime_ids(client, username):
-    ids = []
-    offset = 0
+def fetch_animelist(client, username):
+    entries = []
     while True:
-        r = await client.get(URL_ANIMELIST.format(username, offset))
-        data = r.json()
-        if not data:
-            break
-        ids.extend(str(entry['anime_id']) for entry in data)
-        if len(data) < 300:
-            break
-        offset += 300
-    return ids
+        r = client.get(URL_ANIMELIST.format(username, len(entries)))
+        content_type = r.headers.get('content-type', '')
+        if r.status_code != 200 or 'json' not in content_type:
+            sys.exit(f"MyAnimeList did not return the list: HTTP {r.status_code}, {content_type}\n{r.text[:300]}")
+        page = r.json()
+        entries.extend(page)
+        if len(page) < PAGE_SIZE:
+            return entries
 
 
-async def fetch_cover(client, anime_ref):
-    for attempt in range(5):
-        try:
-            r = await client.get(URL_ANIME + anime_ref)
-            r.raise_for_status()
-            matches = re.findall(IMAGE_PATTERN, r.text)
-            if matches:
-                return (anime_ref, matches[0])
-            return None
-        except (httpx.HTTPStatusError, httpx.RequestError) as e:
-            status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else 0
-            wait = 2 ** attempt
-            print(f"  [{anime_ref}] error {status}, retry in {wait}s")
-            await asyncio.sleep(wait)
-    return None
+def main(username, output_file):
+    with httpx.Client(headers=HEADERS, follow_redirects=True, timeout=30) as client:
+        entries = fetch_animelist(client, username)
+    print(f"Found {len(entries)} anime for {username}")
 
+    rules = []
+    for entry in entries:
+        match = COVER_PATTERN.match(entry.get('anime_image_path') or '')
+        if match:
+            url = match[1] + match[2]
+            rules.append(f'#more{entry["anime_id"]}{{background-image: url("{url}");}}\n')
+        else:
+            print(f"  [{entry['anime_id']}] no cover")
 
-async def main(username, output_file):
-    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=30) as client:
-        refs = await fetch_anime_ids(client, username)
-        print(f"Found {len(refs)} anime for {username}")
+    if not rules:
+        sys.exit(f"No covers found, leaving {output_file} untouched")
 
-        results = await asyncio.gather(*[fetch_cover(client, ref) for ref in refs])
-
-    with open(output_file, 'w+') as f:
-        for result in results:
-            if result:
-                ref, url = result
-                f.write(f'#more{ref}{{background-image: url("{url}");}}\n')
-
-    written = sum(1 for r in results if r)
-    print(f"Written {written} cover rules to {output_file}")
+    with open(output_file, 'w') as f:
+        f.writelines(rules)
+    print(f"Written {len(rules)} cover rules to {output_file}")
 
 
 if __name__ == '__main__':
@@ -67,4 +53,4 @@ if __name__ == '__main__':
         print("Usage: generate_covers.py <username> [output_file]")
         sys.exit(1)
 
-    asyncio.run(main(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else 'covers.css'))
+    main(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else 'covers.css')
